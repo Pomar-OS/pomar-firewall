@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Firewall
+GenericName=Configurações do Firewall
+Comment=Bloquear conexões de entrada indesejadas
+Exec=macbook-firewall
+Icon=preferences-security-firewall
+Terminal=false
+Categories=Settings;Security;Network;System;Qt;
+Keywords=firewall;ufw;segurança;rede;bloquear;porta;ssh;invisível;
+StartupWMClass=macbook-firewall

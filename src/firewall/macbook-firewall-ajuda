@@ -1,0 +1,377 @@
+#!/usr/bin/python3 -I
+"""macbook-firewall-ajuda: ajudante do Firewall que roda como root (pelo pkexec).
+
+Lista fechada de subcomandos; todo argumento é validado e nada vira texto de shell.
+  estado                              JSON com o estado atual (só leitura)
+  ligar | desligar                    liga/desliga o ufw
+  permitir <serviço>                  regra "allow" (tira a "deny" do mesmo serviço)
+  bloquear <serviço>                  regra "deny" (tira a "allow")
+  remover <serviço>                   tira as regras do serviço
+  bloquear-todas sim|nao              guarda e tira as permissões que não são essenciais / devolve
+  invisivel sim|nao                   não responde a ping (echo-request) em IPv4 e IPv6
+Serviços: ssh mdns smb kdeconnect porta:<n>[-<m>]/<tcp|udp|any>
+
+SEGURANÇA: a porta 22/tcp (SSH) é o único acesso de manutenção ao MacBook. Este ajudante nunca bloqueia nem
+remove a regra do SSH e, depois de qualquer mudança, confere que ela continua lá (e a recria se faltar).
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+__version__ = '1.0.0'
+
+# Os desvios por variável de ambiente só valem fora do root (testes com um ufw falso).
+_TESTE = os.geteuid() != 0
+UFW = (os.environ.get('MACBOOK_FIREWALL_UFW') if _TESTE else None) or '/usr/sbin/ufw'
+ETC = (os.environ.get('MACBOOK_FIREWALL_ETC') if _TESTE else None) or '/etc/ufw'
+ESTADO = (os.environ.get('MACBOOK_FIREWALL_ESTADO') if _TESTE else None) or '/var/lib/macbook-firewall/estado.json'
+
+SERVICOS = {                    # id → partes (protocolo, portas no formato do ufw)
+    'ssh': [('tcp', '22')],
+    'mdns': [('udp', '5353')],
+    'smb': [('tcp', '139,445'), ('udp', '137,138')],
+    'kdeconnect': [('tcp', '1714:1764'), ('udp', '1714:1764')],
+}
+ESSENCIAIS = ('ssh', 'mdns')    # ficam permitidos mesmo com "Bloquear todas" (no Mac: Bonjour, DHCP…)
+RE_PORTA = re.compile(r'porta:(\d{1,5})(?:-(\d{1,5}))?/(tcp|udp|any)')
+RE_ICMP4 = re.compile(r'^(-A ufw-before-input -p icmp --icmp-type echo-request -j )(ACCEPT|DROP)[ \t]*$', re.M)
+RE_ICMP6 = re.compile(r'^(-A ufw6-before-input -p icmpv6 --icmpv6-type echo-request -j )(ACCEPT|DROP)[ \t]*$', re.M)
+
+
+class Erro(Exception):
+    codigo = 1
+
+
+class Invalido(Erro):
+    codigo = 2
+
+
+class Recusado(Erro):
+    codigo = 3
+
+
+# ---------------------------------------------------------------- validação
+def partes_do_servico(sid):
+    """id validado → lista de (protocolo, portas). Levanta Invalido para qualquer outra coisa."""
+    if not isinstance(sid, str) or len(sid) > 32:
+        raise Invalido('serviço inválido')
+    if sid in SERVICOS:
+        return SERVICOS[sid]
+    m = RE_PORTA.fullmatch(sid)
+    if not m:
+        raise Invalido(f'serviço desconhecido: {sid!r}')
+    a = int(m.group(1))
+    b = int(m.group(2)) if m.group(2) else None
+    proto = m.group(3)
+    if not 1 <= a <= 65535 or (b is not None and not a < b <= 65535):
+        raise Invalido('porta fora do intervalo (1–65535)')
+    if b is not None and proto == 'any':
+        raise Invalido('um intervalo de portas precisa de protocolo (TCP ou UDP)')
+    if proto in ('tcp', 'any') and a <= 22 <= (b or a):
+        raise Recusado('a porta 22/tcp é do Acesso remoto (SSH) e não pode ser mexida como porta avulsa')
+    return [(proto, f'{a}:{b}' if b else str(a))]
+
+
+def portas_cobrem_22(texto):
+    for pedaco in str(texto).split(','):
+        try:
+            if ':' in pedaco:
+                a, b = (int(x) for x in pedaco.split(':', 1))
+            else:
+                a = b = int(pedaco)
+        except ValueError:
+            return True                 # na dúvida, trata como perigoso
+        if a <= 22 <= b:
+            return True
+    return False
+
+
+def comando_seguro(args):
+    """Última barreira antes do ufw: lista fechada de comandos e nenhum que possa cortar o SSH."""
+    if not args:
+        raise Recusado('comando vazio')
+    primeiro = args[0]
+    if args[:2] == ['--force', 'enable'] or args == ['disable'] or args == ['reload'] or args == ['status']:
+        return args
+    if primeiro not in ('allow', 'deny', 'delete'):
+        raise Recusado(f'comando do ufw fora da lista: {primeiro}')
+    acao = args[1] if primeiro == 'delete' else primeiro
+    perigoso = primeiro == 'delete' or acao in ('deny', 'reject')
+    if perigoso:
+        if 'OpenSSH' in args or 'ssh' in args:
+            raise Recusado('a regra do Acesso remoto (SSH) não pode ser removida nem bloqueada')
+        proto = args[args.index('proto') + 1] if 'proto' in args else 'any'
+        porta = args[args.index('port') + 1] if 'port' in args else None
+        if porta is None or (proto in ('tcp', 'any') and portas_cobrem_22(porta)):
+            raise Recusado('a porta 22/tcp (SSH) não pode ser bloqueada nem removida')
+    for a in args:
+        if not re.fullmatch(r'[A-Za-z0-9:,._-]{1,32}', a):
+            raise Invalido(f'argumento estranho: {a!r}')
+    return args
+
+
+def ufw(*args, checar=True):
+    args = comando_seguro(list(args))
+    amb = {'LC_ALL': 'C', 'LANG': 'C', 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'}
+    try:
+        r = subprocess.run([UFW] + args, capture_output=True, text=True, timeout=90, env=amb,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Erro(f'não foi possível rodar o ufw: {e}')
+    if checar and r.returncode != 0:
+        raise Erro((r.stderr or r.stdout).strip() or f'ufw {" ".join(args)} falhou')
+    return r
+
+
+def espec(proto, portas):
+    return (['proto', proto] if proto != 'any' else []) + ['to', 'any', 'port', portas]
+
+
+# ---------------------------------------------------------------- leitura do estado
+def ler(caminho):
+    try:
+        with open(caminho, encoding='utf-8') as f:
+            return f.read()
+    except OSError:
+        return ''
+
+
+def regras():
+    """Regras de entrada do user.rules (IPv4; o ufw espelha no IPv6): [(acao, proto, porta, app)] e as outras."""
+    simples, outras = [], []
+    for linha in ler(os.path.join(ETC, 'user.rules')).splitlines():
+        if not linha.startswith('### tuple ###'):
+            continue
+        c = linha[len('### tuple ###'):].split()
+        if len(c) < 7:
+            continue
+        acao, proto, dport, dst, sport, src = c[:6]
+        app = c[6] if len(c) >= 9 else '-'
+        direcao = c[-1]
+        acao = acao.replace('_log-all', '').replace('_log', '')
+        if direcao == 'in' and dst == '0.0.0.0/0' and src == '0.0.0.0/0' and sport == 'any' and dport != 'any':
+            simples.append((acao, proto, dport, app))
+        else:
+            outras.append(' '.join(c))
+    return simples, outras
+
+
+def acao_de(simples, proto, portas):
+    for a, p, d, _app in simples:
+        if p == proto and d == portas:
+            return 'allow' if a in ('allow', 'limit') else 'deny'
+    return None
+
+
+def ssh_permitido(simples=None):
+    simples = regras()[0] if simples is None else simples
+    return any(a in ('allow', 'limit') and p in ('tcp', 'any') and portas_cobrem_22(d) for a, p, d, _ in simples)
+
+
+def ler_estado_proprio():
+    try:
+        d = json.loads(ler(ESTADO) or '{}')
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+def gravar_estado_proprio(d):
+    pasta = os.path.dirname(ESTADO)
+    os.makedirs(pasta, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=pasta, prefix='.estado-')
+    with os.fdopen(fd, 'w') as f:
+        json.dump(d, f, indent=1)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, ESTADO)
+
+
+def servicos(simples):
+    """[{'id', 'acao'}] reconhecendo os serviços conhecidos; o resto vira porta avulsa."""
+    usados, lista = set(), []
+    for sid, partes in SERVICOS.items():
+        acoes = [acao_de(simples, p, d) for p, d in partes]
+        if sid == 'ssh' and ssh_permitido(simples):
+            acoes = ['allow']
+            usados.update((p, d) for _a, p, d, app in simples if p in ('tcp', 'any') and d == '22')
+        if any(acoes):
+            lista.append({'id': sid, 'acao': 'allow' if 'allow' in acoes else 'deny'})
+            usados.update(partes)
+    for a, p, d, _app in simples:
+        if (p, d) in usados or p not in ('tcp', 'udp', 'any') or not re.fullmatch(r'\d+(:\d+)?', d):
+            continue
+        usados.add((p, d))
+        lista.append({'id': f'porta:{d.replace(":", "-")}/{p}', 'acao': 'allow' if a in ('allow', 'limit') else 'deny'})
+    return lista
+
+
+def ativo():
+    r = ufw('status', checar=False)
+    if r.returncode == 0 and r.stdout.strip():
+        return 'Status: active' in r.stdout
+    return re.search(r'^ENABLED=yes', ler(os.path.join(ETC, 'ufw.conf')), re.M) is not None
+
+
+def invisivel():
+    m = RE_ICMP4.search(ler(os.path.join(ETC, 'before.rules')))
+    return bool(m and m.group(2) == 'DROP')
+
+
+def estado():
+    simples, outras = regras()
+    proprio = ler_estado_proprio()
+    return {'ativo': ativo(), 'bloquear_todas': bool(proprio.get('bloquear_todas')), 'invisivel': invisivel(),
+            'servicos': servicos(simples), 'outras': outras, 'versao': __version__}
+
+
+# ---------------------------------------------------------------- mudanças
+def garantir_ssh():
+    if ssh_permitido():
+        return
+    r = ufw('allow', 'OpenSSH', checar=False)
+    if r.returncode != 0 or not ssh_permitido():
+        ufw('allow', 'proto', 'tcp', 'to', 'any', 'port', '22')
+
+
+def mudar(sid, nova):
+    """nova: 'allow' | 'deny' | None (remover)."""
+    partes = partes_do_servico(sid)
+    if sid == 'ssh':
+        if nova != 'allow':
+            raise Recusado('o Acesso remoto (SSH) é necessário para a manutenção e não pode ser bloqueado nem '
+                           'removido')
+        garantir_ssh()
+        return
+    proprio = ler_estado_proprio()
+    if nova == 'allow' and proprio.get('bloquear_todas') and sid not in ESSENCIAIS:
+        raise Recusado('"Bloquear todas as conexões de entrada" está ligado; desligue-o para permitir serviços')
+    simples = regras()[0]
+    for proto, portas in partes:
+        atual = acao_de(simples, proto, portas)
+        if atual and atual != nova:
+            for a, p, d, _app in simples:
+                if p == proto and d == portas:
+                    ufw('delete', a, *espec(proto, portas))
+        if nova and atual != nova:
+            ufw(nova, *espec(proto, portas))
+    if nova is None and proprio.get('guardadas') and sid in proprio['guardadas']:
+        proprio['guardadas'].remove(sid)
+        gravar_estado_proprio(proprio)
+
+
+def bloquear_todas(ligar):
+    proprio = ler_estado_proprio()
+    if ligar:
+        if proprio.get('bloquear_todas'):
+            return
+        guardadas = [s['id'] for s in servicos(regras()[0]) if s['acao'] == 'allow' and s['id'] not in ESSENCIAIS]
+        garantir_ssh()
+        gravar_estado_proprio({'bloquear_todas': True, 'guardadas': guardadas})
+        for sid in guardadas:
+            mudar(sid, None)
+        proprio = ler_estado_proprio()
+        proprio['guardadas'] = guardadas          # mudar() não tira de "guardadas" aqui: elas voltam depois
+        gravar_estado_proprio(proprio)
+    else:
+        guardadas = [g for g in proprio.get('guardadas', []) if isinstance(g, str)]
+        gravar_estado_proprio({'bloquear_todas': False, 'guardadas': []})
+        for sid in guardadas:
+            try:
+                mudar(sid, 'allow')
+            except Invalido:
+                pass
+
+
+def trocar_icmp(texto, regex, alvo):
+    novo, n = regex.subn(lambda m: m.group(1) + alvo, texto)
+    if n != 1:
+        raise Erro('não achei a linha de echo-request esperada nas regras do ufw')
+    return novo
+
+
+def gravar_regras(caminho, texto):
+    st = os.stat(caminho)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(caminho), prefix='.macbook-firewall-')
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(texto)
+    os.chmod(tmp, st.st_mode & 0o7777)
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except PermissionError:
+        pass
+    os.replace(tmp, caminho)
+
+
+def modo_invisivel(ligar):
+    alvo = 'DROP' if ligar else 'ACCEPT'
+    arquivos = [(os.path.join(ETC, 'before.rules'), RE_ICMP4), (os.path.join(ETC, 'before6.rules'), RE_ICMP6)]
+    originais, novos = {}, {}
+    for caminho, regex in arquivos:
+        originais[caminho] = ler(caminho)
+        if not originais[caminho]:
+            raise Erro(f'não consegui ler {caminho}')
+        novos[caminho] = trocar_icmp(originais[caminho], regex, alvo)
+    if all(novos[c] == originais[c] for c in novos):
+        return                                         # já está assim (idempotente)
+    for c in novos:
+        gravar_regras(c, novos[c])
+    if ativo():
+        r = ufw('reload', checar=False)
+        if r.returncode != 0:                          # volta como estava
+            for c in originais:
+                gravar_regras(c, originais[c])
+            ufw('reload', checar=False)
+            raise Erro('o ufw recusou as regras novas; nada foi mudado: ' + (r.stderr or r.stdout).strip())
+
+
+def sim_nao(v):
+    if v not in ('sim', 'nao'):
+        raise Invalido('use sim ou nao')
+    return v == 'sim'
+
+
+def executar(argv):
+    if not argv:
+        raise Invalido(__doc__.strip().splitlines()[0])
+    cmd, resto = argv[0], argv[1:]
+    aridade = {'estado': 0, 'ligar': 0, 'desligar': 0, 'permitir': 1, 'bloquear': 1, 'remover': 1,
+               'bloquear-todas': 1, 'invisivel': 1, '--version': 0}
+    if cmd not in aridade:
+        raise Invalido(f'subcomando desconhecido: {cmd!r}')
+    if len(resto) != aridade[cmd]:
+        raise Invalido(f'{cmd} pede {aridade[cmd]} argumento(s)')
+    if cmd == '--version':
+        print(f'macbook-firewall-ajuda {__version__}')
+        return
+    if cmd == 'estado':
+        print(json.dumps(estado(), ensure_ascii=False))
+        return
+    if cmd == 'ligar':
+        garantir_ssh()
+        ufw('--force', 'enable')
+    elif cmd == 'desligar':
+        ufw('disable')
+    elif cmd in ('permitir', 'bloquear', 'remover'):
+        mudar(resto[0], {'permitir': 'allow', 'bloquear': 'deny', 'remover': None}[cmd])
+    elif cmd == 'bloquear-todas':
+        bloquear_todas(sim_nao(resto[0]))
+    elif cmd == 'invisivel':
+        modo_invisivel(sim_nao(resto[0]))
+    garantir_ssh()                                     # depois de qualquer mudança, o SSH continua liberado
+    print(json.dumps(estado(), ensure_ascii=False))
+
+
+def main():
+    try:
+        executar(sys.argv[1:])
+    except Erro as e:
+        print(str(e), file=sys.stderr)
+        return e.codigo
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

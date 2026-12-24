@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Service
+X-KDE-ServiceTypes=SystemSettingsExternalApp
+X-KDE-System-Settings-Parent-Category=network
+X-KDE-Weight=60
+Exec=macbook-firewall
+Icon=preferences-security-firewall
+Name=Firewall
+Comment=Bloquear conexões de entrada indesejadas
+X-KDE-Keywords=firewall,ufw,segurança,rede,bloquear,porta,invisível
