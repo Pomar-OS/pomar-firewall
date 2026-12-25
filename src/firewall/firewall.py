@@ -622,7 +622,7 @@ class DialogoOpcoes(QDialog):
         if not l or l.travada:
             return False
         self.linhas.remove(l)
-        l.setParent(None)
+        l.hide()
         l.deleteLater()
         self.escolhida = None
         self._habilitar()
