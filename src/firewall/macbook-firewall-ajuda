@@ -34,10 +34,10 @@ SERVICOS = {                    # id → partes (protocolo, portas no formato do
     'mdns': [('udp', '5353')],
     'smb': [('tcp', '139,445'), ('udp', '137,138')],
     'kdeconnect': [('tcp', '1714:1764'), ('udp', '1714:1764')],
-    'compartilhar': [('tcp', '53317'), ('udp', '53317')],   # Compartilhar/AirDrop do Pomar: Tossbox e LocalSend
+    'compartilhar': [('tcp', '53317'), ('udp', '53317')],   # Compartilhar do Pomar: Tossbox e LocalSend
 }
 # ficam permitidos mesmo com "Bloquear todas" (no Mac: Bonjour, DHCP…). O Compartilhar (Tossbox, app padrão do
-# sistema, decisão do dono) também: é o AirDrop do Pomar e só recebe com o aceite do usuário na janela do Tossbox.
+# sistema, decisão do dono) também: é o envio por perto do Pomar e só recebe com o aceite do usuário na janela do Tossbox.
 ESSENCIAIS = ('ssh', 'mdns', 'compartilhar')
 RE_PORTA = re.compile(r'porta:(\d{1,5})(?:-(\d{1,5}))?/(tcp|udp|any)')
 RE_ICMP4 = re.compile(r'^(-A ufw-before-input -p icmp --icmp-type echo-request -j )(ACCEPT|DROP)[ \t]*$', re.M)

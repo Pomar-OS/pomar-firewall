@@ -353,7 +353,7 @@ def main():
         assert not est['outras'], est['outras']
         assert aj.partes_do_servico('compartilhar') == [('tcp', '53317'), ('udp', '53317')]
         assert 'Tossbox/LocalSend' in fw.nome_servico('compartilhar'), fw.nome_servico('compartilhar')
-        # essencial: fica com "Bloquear todas" ligado (é o AirDrop do Pomar) e pode ser permitido com ele ligado
+        # essencial: fica com "Bloquear todas" ligado (é o envio por perto do Pomar) e pode ser permitido com ele ligado
         cod, est, err = ajuda('bloquear-todas', 'sim')
         assert cod == 0 and servs(est).get('compartilhar') == 'allow', (err, est)
         ajuda('remover', 'compartilhar')
