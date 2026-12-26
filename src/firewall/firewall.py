@@ -38,8 +38,9 @@ NOMES = {
     'mdns': 'Descoberta na rede (Bonjour/mDNS)',
     'smb': 'Compartilhamento de arquivos (SMB)',
     'kdeconnect': 'KDE Connect',
+    'compartilhar': marca.texto('{compartilhar} (Tossbox/LocalSend)'),
 }
-SIMBOLOS = {'ssh': 'terminal', 'mdns': 'bonjour', 'smb': 'pasta', 'kdeconnect': 'celular'}
+SIMBOLOS = {'ssh': 'terminal', 'mdns': 'bonjour', 'smb': 'pasta', 'kdeconnect': 'celular', 'compartilhar': 'bonjour'}
 TRAVADOS = ('ssh',)                      # não podem ser bloqueados nem removidos
 TEXTO_LIGADO = 'O firewall está ativado. Conexões de entrada não autorizadas são bloqueadas.'
 TEXTO_TODAS = 'O firewall está ativado e bloqueia todas as conexões de entrada, exceto as essenciais.'
@@ -96,7 +97,7 @@ def planejar(atual, desejado):
     for sid, acao in de_serv.items():
         if sid in TRAVADOS or at_serv.get(sid) == acao:
             continue
-        if todas_de and acao == 'allow' and sid != 'mdns':
+        if todas_de and acao == 'allow' and sid not in ('mdns', 'compartilhar'):
             continue                     # com "Bloquear todas", permissões novas ficam de fora
         cmds.append(['permitir' if acao == 'allow' else 'bloquear', sid])
     if todas_de and not todas_at:

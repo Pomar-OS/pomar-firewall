@@ -341,6 +341,27 @@ def main():
         assert c == [['bloquear-todas', 'nao'], ['permitir', 'smb']], c
 
     @caso
+    def regras_com_comentario_viram_o_servico_compartilhar():
+        # as regras do Tossbox têm comentário (ufw ... comment 'Tossbox/LocalSend'): o fim da tupla é o hex dele
+        preparar()
+        hexa = 'Tossbox/LocalSend'.encode().hex()
+        (ETC / 'user.rules').write_text('\n'.join(tuplas() + [
+            f'### tuple ### allow {p} 53317 0.0.0.0/0 any 0.0.0.0/0 in comment={hexa}' for p in ('tcp', 'udp')]) + '\n')
+        cod, est, err = ajuda('estado')
+        assert cod == 0, err
+        assert servs(est) == {'ssh': 'allow', 'mdns': 'allow', 'compartilhar': 'allow'}, est
+        assert not est['outras'], est['outras']
+        assert aj.partes_do_servico('compartilhar') == [('tcp', '53317'), ('udp', '53317')]
+        assert 'Tossbox/LocalSend' in fw.nome_servico('compartilhar'), fw.nome_servico('compartilhar')
+        # essencial: fica com "Bloquear todas" ligado (é o AirDrop do Pomar) e pode ser permitido com ele ligado
+        cod, est, err = ajuda('bloquear-todas', 'sim')
+        assert cod == 0 and servs(est).get('compartilhar') == 'allow', (err, est)
+        ajuda('remover', 'compartilhar')
+        cod, est, err = ajuda('permitir', 'compartilhar')
+        assert cod == 0 and servs(est).get('compartilhar') == 'allow', (err, est)
+        ajuda('bloquear-todas', 'nao')
+
+    @caso
     def nomes_e_portas_avulsas():
         assert fw.nome_servico('ssh') == 'Acesso remoto (SSH)'
         assert fw.nome_servico('mdns') == 'Descoberta na rede (Bonjour/mDNS)'
@@ -390,7 +411,7 @@ def main():
         assert ssh.sid == 'ssh' and ssh.travada and ssh.combo is None, 'SSH não está travado no topo'
         d.escolher(ssh)
         assert not d.b_menos.isEnabled() and not d.remover_escolhida() and 'ssh' in d.ids()
-        assert d.disponiveis() == ['smb', 'kdeconnect'], d.disponiveis()
+        assert d.disponiveis() == ['smb', 'kdeconnect', 'compartilhar'], d.disponiveis()
         d.adicionar('smb')
         d.pedir_porta = lambda: 'porta:8080/tcp'
         d.outra_porta()
